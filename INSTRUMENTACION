@@ -1,0 +1,468 @@
+/*
+=====================================================
+ MONITOR DE SIGNOS VITALES IoT
+ Bioingeniería USC
+=====================================================
+
+DISPOSITIVOS:
+- ESP32
+- MAX30102
+- LCD I2C 16x2
+- DS18B20
+- LED rojo
+- LED verde
+- Buzzer
+
+=====================================================
+CONEXIONES
+=====================================================
+
+MAX30102 SDA -> GPIO 21
+MAX30102 SCL -> GPIO 22
+
+LCD SDA      -> GPIO 21
+LCD SCL      -> GPIO 22
+
+DS18B20 DATA -> GPIO 13
+
+LED ROJO     -> GPIO 2
+LED VERDE    -> GPIO 4
+
+BUZZER       -> GPIO 15
+
+=====================================================
+*/
+
+#include <WiFi.h>
+#include <UbidotsEsp32Mqtt.h>
+
+#include <Wire.h>
+#include "MAX30105.h"
+#include "heartRate.h"
+
+#include <LiquidCrystal_I2C.h>
+
+#include <OneWire.h>
+#include <DallasTemperature.h>
+
+// =====================================================
+// WIFI Y UBIDOTS
+// =====================================================
+
+const char* WIFI_SSID = "TU_WIFI";
+const char* WIFI_PASS = "TU_PASSWORD";
+
+const char* UBIDOTS_TOKEN = "TU_TOKEN";
+
+// =====================================================
+
+const char* DEVICE_LABEL = "monitor-bioingenieria";
+
+const char* VAR_BPM  = "frecuencia-cardiaca";
+const char* VAR_SPO2 = "spo2";
+const char* VAR_TEMP = "temperatura";
+
+// =====================================================
+// UBIDOTS
+// =====================================================
+
+Ubidots ubidots(UBIDOTS_TOKEN);
+
+// =====================================================
+// MAX30102
+// =====================================================
+
+MAX30105 particleSensor;
+
+// =====================================================
+// LCD
+// =====================================================
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// =====================================================
+// DS18B20
+// =====================================================
+
+#define ONE_WIRE_BUS 13
+
+OneWire oneWire(ONE_WIRE_BUS);
+
+DallasTemperature tempSensor(&oneWire);
+
+// =====================================================
+// LEDS Y BUZZER
+// =====================================================
+
+#define LED_ROJO 2
+#define LED_VERDE 4
+#define BUZZER 15
+
+// =====================================================
+// BPM
+// =====================================================
+
+const byte RATE_SIZE = 4;
+
+byte rates[RATE_SIZE];
+
+byte rateSpot = 0;
+
+long lastBeat = 0;
+
+float beatsPerMinute;
+
+int beatAvg = 0;
+
+// =====================================================
+// VARIABLES
+// =====================================================
+
+float temperatura = 0;
+
+int spo2 = 98;
+
+// =====================================================
+// TIMERS
+// =====================================================
+
+unsigned long lastLCDUpdate = 0;
+
+unsigned long lastTempRead = 0;
+
+unsigned long lastPublish = 0;
+
+const long publishInterval = 10000;
+
+// =====================================================
+// WIFI
+// =====================================================
+
+void conectarWiFi()
+{
+  Serial.print("Conectando WiFi");
+
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  while (WiFi.status() != WL_CONNECTED)
+  {
+    delay(500);
+
+    Serial.print(".");
+  }
+
+  Serial.println();
+
+  Serial.println("WiFi conectado");
+
+  Serial.print("IP: ");
+
+  Serial.println(WiFi.localIP());
+}
+
+// =====================================================
+// SETUP
+// =====================================================
+
+void setup()
+{
+  Serial.begin(115200);
+
+  Serial.println("Inicializando...");
+
+  // ================= PINES =================
+
+  pinMode(LED_ROJO, OUTPUT);
+
+  pinMode(LED_VERDE, OUTPUT);
+
+  pinMode(BUZZER, OUTPUT);
+
+  // ================= I2C =================
+
+  Wire.begin(21,22);
+
+  // ================= LCD =================
+
+  lcd.init();
+
+  lcd.backlight();
+
+  lcd.setCursor(0,0);
+
+  lcd.print("Iniciando");
+
+  // ================= TEMPERATURA =================
+
+  tempSensor.begin();
+
+  // ================= MAX30102 =================
+
+  if (!particleSensor.begin(Wire, I2C_SPEED_FAST))
+  {
+    Serial.println("MAX30102 no encontrado");
+
+    lcd.clear();
+
+    lcd.print("MAX ERROR");
+
+    while (1);
+  }
+
+  Serial.println("MAX30102 OK");
+
+  // =================================================
+  // CONFIG SENSOR
+  // =================================================
+
+  particleSensor.setup();
+
+  particleSensor.setPulseAmplitudeRed(0x0A);
+
+  particleSensor.setPulseAmplitudeGreen(0);
+
+  // =================================================
+  // WIFI
+  // =================================================
+
+  conectarWiFi();
+
+  // =================================================
+  // UBIDOTS
+  // =================================================
+
+  ubidots.setDebug(true);
+
+  ubidots.connectToWifi(WIFI_SSID, WIFI_PASS);
+
+  ubidots.setup();
+
+  ubidots.reconnect();
+
+  // =================================================
+
+  lcd.clear();
+
+  lcd.print("MSV LISTO");
+
+  delay(2000);
+}
+
+// =====================================================
+// LOOP
+// =====================================================
+
+void loop()
+{
+  // =================================================
+  // RECONEXION WIFI
+  // =================================================
+
+  if (WiFi.status() != WL_CONNECTED)
+  {
+    conectarWiFi();
+  }
+
+  // =================================================
+  // RECONEXION UBIDOTS
+  // =================================================
+
+  if (!ubidots.connected())
+  {
+    ubidots.reconnect();
+  }
+
+  ubidots.loop();
+
+  // =================================================
+  // LEER SENSOR
+  // =================================================
+
+  long irValue = particleSensor.getIR();
+
+  // =================================================
+  // DETECTAR LATIDO
+  // =================================================
+
+  if (checkForBeat(irValue))
+  {
+    long delta = millis() - lastBeat;
+
+    lastBeat = millis();
+
+    beatsPerMinute = 60 / (delta / 1000.0);
+
+    if (beatsPerMinute < 255 && beatsPerMinute > 20)
+    {
+      rates[rateSpot++] = (byte)beatsPerMinute;
+
+      rateSpot %= RATE_SIZE;
+
+      beatAvg = 0;
+
+      for (byte x = 0 ; x < RATE_SIZE ; x++)
+      {
+        beatAvg += rates[x];
+      }
+
+      beatAvg /= RATE_SIZE;
+    }
+  }
+
+  // =================================================
+  // SIN DEDO
+  // =================================================
+
+  if (irValue < 50000)
+  {
+    digitalWrite(LED_ROJO, HIGH);
+
+    digitalWrite(LED_VERDE, LOW);
+
+    tone(BUZZER,1000);
+
+    beatAvg = 0;
+  }
+
+  // =================================================
+  // CON DEDO
+  // =================================================
+
+  else
+  {
+    digitalWrite(LED_ROJO, LOW);
+
+    digitalWrite(LED_VERDE, HIGH);
+
+    noTone(BUZZER);
+
+    // ================= SpO2 SIMPLE =================
+
+    if(irValue > 120000)
+      spo2 = 99;
+
+    else if(irValue > 90000)
+      spo2 = 98;
+
+    else if(irValue > 70000)
+      spo2 = 97;
+
+    else
+      spo2 = 96;
+  }
+
+  // =================================================
+  // TEMPERATURA CADA 2 SEGUNDOS
+  // =================================================
+
+  if(millis() - lastTempRead > 2000)
+  {
+    lastTempRead = millis();
+
+    tempSensor.requestTemperatures();
+
+    temperatura = tempSensor.getTempCByIndex(0);
+  }
+
+  // =================================================
+  // SERIAL
+  // =================================================
+
+  Serial.print("IR=");
+
+  Serial.print(irValue);
+
+  Serial.print(", BPM=");
+
+  Serial.print(beatAvg);
+
+  Serial.print(", SpO2=");
+
+  Serial.print(spo2);
+
+  Serial.print(", Temp=");
+
+  Serial.println(temperatura);
+
+  // =================================================
+  // LCD
+  // =================================================
+
+  if(millis() - lastLCDUpdate > 1000)
+  {
+    lastLCDUpdate = millis();
+
+    lcd.setCursor(0,0);
+
+    if(irValue < 50000)
+    {
+      lcd.print("Sin dedo      ");
+
+      lcd.setCursor(0,1);
+
+      lcd.print("Coloque dedo  ");
+    }
+
+    else
+    {
+      // ================= LINEA 1 =================
+
+      lcd.print("BPM:");
+
+      lcd.print(beatAvg);
+
+      lcd.print(" ");
+
+      lcd.setCursor(9,0);
+
+      lcd.print("O2:");
+
+      lcd.print(spo2);
+
+      lcd.print(" ");
+
+      // ================= LINEA 2 =================
+
+      lcd.setCursor(0,1);
+
+      lcd.print("T:");
+
+      lcd.print(temperatura);
+
+      lcd.print("C     ");
+    }
+  }
+
+  // =================================================
+  // UBIDOTS
+  // =================================================
+
+  if(millis() - lastPublish > publishInterval)
+  {
+    lastPublish = millis();
+
+    ubidots.add(VAR_BPM, beatAvg);
+
+    ubidots.add(VAR_SPO2, spo2);
+
+    ubidots.add(VAR_TEMP, temperatura);
+
+    bool ok = ubidots.publish(DEVICE_LABEL);
+
+    if(ok)
+    {
+      Serial.println("Datos enviados a Ubidots");
+    }
+
+    else
+    {
+      Serial.println("Error enviando datos");
+    }
+  }
+
+  // =================================================
+  // DELAY MINIMO
+  // =================================================
+
+  delay(5);
+}
